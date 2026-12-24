@@ -1,0 +1,202 @@
+import { askForSticks, FrameDecoder, hidInput, serialInput, simulatorMode } from './dji.ts'
+import { djiSticks, type Input, type Profile, standardGamepad } from './profile.ts'
+
+export type Controller = {
+  key: string
+  name: string
+  source: 'gamepad' | 'hid' | 'serial'
+  vendor: number
+  product: number
+  input: Input | null
+  preset: Profile | null
+}
+
+type HidDevice = EventTarget & { vendorId: number; productId: number; productName: string; opened: boolean; open(): Promise<void> }
+type Hid = EventTarget & { getDevices(): Promise<HidDevice[]>; requestDevice(options: { filters: object[] }): Promise<HidDevice[]> }
+type Port = {
+  open(options: { baudRate: number }): Promise<void>
+  close(): Promise<void>
+  getInfo(): { usbVendorId?: number; usbProductId?: number }
+  readable: ReadableStream<Uint8Array> | null
+  writable: WritableStream<Uint8Array> | null
+}
+type Serial = EventTarget & { getPorts(): Promise<Port[]>; requestPort(options: { filters: object[] }): Promise<Port> }
+
+const EDGETX = { vendorId: 0x1209, productId: 0x4f54 }
+const DJI = 0x2ca3
+const DJI_FPV_3 = { vendorId: DJI, productId: 0x1021 }
+const MOVED = 0.4
+
+const matches = (device: { vendorId: number; productId: number }, wanted: typeof EDGETX) => device.vendorId === wanted.vendorId && device.productId === wanted.productId
+
+function edgetxInput(data: DataView): Input | null {
+  if (data.byteLength < 19 || data.byteLength > 20) return null
+  return {
+    axes: Array.from({ length: 8 }, (_, index) => (data.getUint16(3 + index * 2, true) - 1024) / 1024),
+    buttons: Array.from({ length: 24 }, (_, index) => data.getUint8(index >> 3) >> (index & 7) & 1)
+  }
+}
+
+export function identify(id: string) {
+  const chrome = id.match(/^(.*?)\s*\((?:STANDARD GAMEPAD\s*)?Vendor: ([0-9a-f]{4}) Product: ([0-9a-f]{4})\)/i)
+  const firefox = id.match(/^([0-9a-f]{1,4})-([0-9a-f]{1,4})-(.*)$/i)
+  if (chrome) return { name: chrome[1] || id, vendor: parseInt(chrome[2], 16), product: parseInt(chrome[3], 16) }
+  if (firefox) return { name: firefox[3] || id, vendor: parseInt(firefox[1], 16), product: parseInt(firefox[2], 16) }
+  return { name: id, vendor: 0, product: 0 }
+}
+
+export class Controllers {
+  active: Controller | null = null
+  #changed: () => void
+  #failed: (error: Error) => void
+  #opened = new Map<object, Controller>()
+  #gamepads = new Map<number, Controller>()
+  #seen = new Map<Controller, number[]>()
+
+  constructor(changed: () => void, failed: (error: Error) => void = () => {}) {
+    this.#changed = changed
+    this.#failed = failed
+  }
+
+  get hid() {
+    return (navigator as Navigator & { hid?: Hid }).hid
+  }
+
+  get serial() {
+    return (navigator as Navigator & { serial?: Serial }).serial
+  }
+
+  start() {
+    this.hid?.addEventListener('connect', event => this.#try(this.#openHid((event as Event & { device: HidDevice }).device)))
+    this.hid?.addEventListener('disconnect', event => this.#close((event as Event & { device: HidDevice }).device))
+    this.serial?.addEventListener('connect', event => this.#try(this.#openSerial(event.target as unknown as Port)))
+    this.#try(this.hid?.getDevices().then(devices => Promise.all(devices.map(device => this.#openHid(device)))))
+    this.#try(this.serial?.getPorts().then(ports => Promise.all(ports.map(port => this.#openSerial(port)))))
+  }
+
+  async pairHid() {
+    const [device] = await this.hid!.requestDevice({ filters: [EDGETX, DJI_FPV_3] })
+    if (device) await this.#openHid(device)
+  }
+
+  async pairSerial() {
+    await this.#openSerial(await this.serial!.requestPort({ filters: [{ usbVendorId: DJI }] }))
+  }
+
+  poll() {
+    const pads = navigator.getGamepads?.() ?? []
+    for (const [index, controller] of this.#gamepads) {
+      if (pads[index]?.connected && pads[index].id === controller.key.split('|')[1]) continue
+      this.#gamepads.delete(index)
+      this.#forget(controller)
+    }
+    for (const pad of pads) {
+      if (!pad?.connected) continue
+      let controller = this.#gamepads.get(pad.index)
+      if (!controller) {
+        controller = this.#gamepad(pad)
+        this.#gamepads.set(pad.index, controller)
+      }
+      controller.input = { axes: [...pad.axes], buttons: pad.buttons.map(button => button.value) }
+    }
+    const direct = [...this.#opened.values()].filter(controller => controller.input)
+    const others = [...this.#gamepads.values()].filter(pad => !direct.some(controller => controller.vendor === pad.vendor && controller.product === pad.product))
+    for (const controller of [...direct, ...others]) if (this.#moved(controller)) this.#activate(controller)
+    if (this.active && ![...direct, ...others].includes(this.active)) this.#activate(direct[0] ?? others[0] ?? null)
+    if (!this.active && direct.length + others.length) this.#activate(direct[0] ?? others[0])
+  }
+
+  #try(work?: Promise<unknown>) {
+    work?.catch(this.#failed)
+  }
+
+  #activate(controller: Controller | null) {
+    if (controller === this.active) return
+    this.active = controller
+    this.#changed()
+  }
+
+  #forget(controller: Controller) {
+    this.#seen.delete(controller)
+    if (this.active === controller) this.#activate(null)
+  }
+
+  #moved(controller: Controller) {
+    const now = [...controller.input!.axes, ...controller.input!.buttons]
+    const before = this.#seen.get(controller)
+    if (before && !now.some((value, index) => Math.abs(value - before[index]) > MOVED)) return false
+    this.#seen.set(controller, now)
+    return before !== undefined
+  }
+
+  #make(source: Controller['source'], id: string, name: string, vendor: number, product: number, preset: Profile | null): Controller {
+    return { key: [source, id, navigator.platform].join('|'), name, source, vendor, product, input: null, preset }
+  }
+
+  #gamepad(pad: Gamepad) {
+    const { name, vendor, product } = identify(pad.id)
+    return this.#make('gamepad', pad.id, name, vendor, product, pad.mapping === 'standard' ? standardGamepad : null)
+  }
+
+  async #openHid(device: HidDevice) {
+    const decode = matches(device, EDGETX) ? edgetxInput : matches(device, DJI_FPV_3) ? hidInput : null
+    if (!decode || this.#opened.has(device)) return
+    const controller = this.#make('hid', device.productName, device.productName, device.vendorId, device.productId, decode === hidInput ? djiSticks : null)
+    this.#opened.set(device, controller)
+    try {
+      if (!device.opened) await device.open()
+    } catch (error) {
+      this.#opened.delete(device)
+      throw error
+    }
+    device.addEventListener('inputreport', event => { controller.input = decode((event as Event & { data: DataView }).data) ?? controller.input })
+  }
+
+  #close(device: object) {
+    const controller = this.#opened.get(device)
+    this.#opened.delete(device)
+    if (controller) this.#forget(controller)
+  }
+
+  async #openSerial(port: Port) {
+    const { usbVendorId, usbProductId } = port.getInfo()
+    if (usbVendorId !== DJI || this.#opened.has(port)) return
+    const controller = this.#make('serial', 'DJI RC-N', 'DJI RC-N', DJI, usbProductId ?? 0, djiSticks)
+    this.#opened.set(port, controller)
+    let writer: WritableStreamDefaultWriter<Uint8Array> | undefined
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
+    let timer: ReturnType<typeof setInterval> | undefined
+    try {
+      await port.open({ baudRate: 115200 })
+      writer = port.writable!.getWriter()
+      reader = port.readable!.getReader()
+      const send = (bytes: Uint8Array) => { writer!.write(bytes).catch(() => {}) }
+      const decoder = new FrameDecoder()
+      let answered = performance.now()
+      send(simulatorMode)
+      send(askForSticks)
+      timer = setInterval(() => {
+        if (performance.now() - answered > 3000) reader!.cancel().catch(() => {})
+        else send(askForSticks)
+      }, 50)
+      for (;;) {
+        const { value, done } = await reader.read()
+        if (done) break
+        for (const bytes of decoder.push(value)) {
+          const input = serialInput(bytes)
+          if (!input) continue
+          controller.input = input
+          answered = performance.now()
+          send(askForSticks)
+        }
+      }
+      if (!controller.input) throw Object.assign(new Error('The remote did not answer'), { name: 'NoAnswerError' })
+    } finally {
+      clearInterval(timer)
+      this.#close(port)
+      reader?.releaseLock()
+      writer?.releaseLock()
+      await port.close().catch(() => {})
+    }
+  }
+}

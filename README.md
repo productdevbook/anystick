@@ -1,0 +1,74 @@
+# anystick
+
+Any RC transmitter, gamepad or flight stick as throttle, yaw, pitch and roll in the browser. No dependencies.
+
+A radio does not say which stick is on which channel, and its owner can change it. So anystick knows the devices that can be known, and learns every other one with a short wizard.
+
+## Devices
+
+| Device | How it connects | Setup |
+|---|---|---|
+| Xbox, PlayStation and other gamepads the browser calls "standard" | Gamepad API | None |
+| EdgeTX and OpenTX radios in USB Joystick mode | Gamepad API or WebHID | Wizard, once |
+| Other radios, simulator dongles and flight sticks that appear as a USB joystick | Gamepad API | Wizard, once |
+| DJI FPV Remote Controller 3 | WebHID, Chrome and Edge | None for the sticks |
+| DJI RC-N1 | Web Serial, Chrome and Edge | None for the sticks, it sends no buttons |
+
+DJI remotes with a screen (RC, RC 2, RC Pro) are not supported. RC-N2 and RC-N3 may work like the RC-N1, but nobody has tried.
+
+**Tested so far:** a Jumper Bumblebee radio with EdgeTX 2.12.6 on macOS, automated tests, and simulated devices in Chromium. The DJI formats come from the projects below and have not been checked on real remotes here.
+
+## Use
+
+```js
+import { Controllers, Reader, Wizard } from 'anystick'
+
+const controllers = new Controllers(() => console.log('Now flying with', controllers.active?.name))
+controllers.start()
+
+let reader = null
+
+function frame(time) {
+  controllers.poll()
+  const device = controllers.active
+  if (device?.input && reader) {
+    const { roll, pitch, yaw, throttle, switches } = reader.read(device.input)
+  }
+  requestAnimationFrame(frame)
+}
+requestAnimationFrame(frame)
+```
+
+`roll`, `pitch` and `yaw` go from -1 to 1, with right and forward positive. `throttle` goes from 0 to 1. Each switch goes from -1 to 1.
+
+`device.preset` is a ready profile, or `null` when the device has to be learned:
+
+```js
+const wizard = new Wizard(['arm', 'mode'], { mode: 3 })
+
+function learn(time) {
+  controllers.poll()
+  const state = wizard.feed(controllers.active.input, time)
+  if (state.profile) {
+    localStorage.setItem(controllers.active.key, JSON.stringify(state.profile))
+    reader = new Reader(state.profile, { arm: 2, mode: 3 })
+  } else {
+    show(state.step, state.release, state.held)
+    requestAnimationFrame(learn)
+  }
+}
+```
+
+The steps are `rest`, `throttle-up`, `throttle-down`, `yaw-right`, `pitch-forward`, `roll-right` and one `switch:<name>` for each name you pass. `release` is true while the stick has to go back to the middle. `held` goes from 0 to 1 while a position is held. `skip()` leaves a switch out.
+
+The second argument of `Reader` says how many positions a switch has. A button that springs back then steps through them, one press at a time.
+
+DJI remotes need a click the first time: call `controllers.pairHid()` or `controllers.pairSerial()` from a button. After that they reconnect alone.
+
+## Sources
+
+The code is written from scratch. The formats were learned from [EdgeTX](https://manual.edgetx.org/edgetx-how-to/joystick-mapping-information-for-game-developers), [fpv-web](https://github.com/rachmataditiya/fpv-web) (MIT) for the DJI FPV Remote Controller 3, and [RCSimBridge](https://github.com/reliasdomi/RCSimBridge) (MIT) for the DJI RC-N1.
+
+## Licence
+
+MIT
