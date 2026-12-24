@@ -11,10 +11,8 @@
     ],
     "types": [],
     "strict": true,
-    "declaration": true,
-    "rewriteRelativeImportExtensions": true,
-    "rootDir": "src",
-    "outDir": "dist"
+    "allowImportingTsExtensions": true,
+    "noEmit": true
   },
   "include": [
     "src"
