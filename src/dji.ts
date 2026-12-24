@@ -1,4 +1,4 @@
-import type { Input } from './profile.ts'
+import type { Input } from "./profile.ts"
 
 const START = 0x55
 const SMALLEST = 13
@@ -6,7 +6,7 @@ const SMALLEST = 13
 function table(polynomial: number) {
   return Array.from({ length: 256 }, (_, index) => {
     let value = index
-    for (let bit = 0; bit < 8; bit++) value = value & 1 ? value >> 1 ^ polynomial : value >> 1
+    for (let bit = 0; bit < 8; bit++) value = value & 1 ? (value >> 1) ^ polynomial : value >> 1
     return value
   })
 }
@@ -20,13 +20,20 @@ const crc8 = (bytes: ArrayLike<number>, length: number) => {
 }
 const crc16 = (bytes: ArrayLike<number>, length: number) => {
   let crc = 0x3692
-  for (let index = 0; index < length; index++) crc = crc >> 8 ^ CRC16[(crc ^ bytes[index]) & 0xff]
+  for (let index = 0; index < length; index++) crc = (crc >> 8) ^ CRC16[(crc ^ bytes[index]) & 0xff]
   return crc
 }
 
-export function frame(sender: number, receiver: number, type: number, set: number, command: number, payload: number[] = []) {
+export function frame(
+  sender: number,
+  receiver: number,
+  type: number,
+  set: number,
+  command: number,
+  payload: number[] = []
+) {
   const length = SMALLEST + payload.length
-  const bytes = [START, length & 0xff, length >> 8 | 0x04]
+  const bytes = [START, length & 0xff, (length >> 8) | 0x04]
   bytes.push(crc8(bytes, 3), sender, receiver, 0xeb, 0x34, type, set, command, ...payload)
   const crc = crc16(bytes, bytes.length)
   return new Uint8Array([...bytes, crc & 0xff, crc >> 8])
@@ -49,13 +56,14 @@ export class FrameDecoder {
       }
       this.#buffer.splice(0, start)
       if (this.#buffer.length < 4) return frames
-      const length = (this.#buffer[1] | this.#buffer[2] << 8) & 0x3ff
+      const length = (this.#buffer[1] | (this.#buffer[2] << 8)) & 0x3ff
       if (crc8(this.#buffer, 3) !== this.#buffer[3] || length < SMALLEST) {
         this.#buffer.shift()
         continue
       }
       if (this.#buffer.length < length) return frames
-      if (crc16(this.#buffer, length - 2) === (this.#buffer[length - 2] | this.#buffer[length - 1] << 8)) frames.push(new Uint8Array(this.#buffer.splice(0, length)))
+      if (crc16(this.#buffer, length - 2) === (this.#buffer[length - 2] | (this.#buffer[length - 1] << 8)))
+        frames.push(new Uint8Array(this.#buffer.splice(0, length)))
       else this.#buffer.shift()
     }
   }
@@ -63,13 +71,18 @@ export class FrameDecoder {
 
 export function serialInput(bytes: Uint8Array): Input | null {
   if (bytes.length < 27 + 2 || bytes[9] !== 0x06 || bytes[10] !== 0x01) return null
-  return { axes: [13, 16, 19, 22, 25].map(offset => Math.min(1, Math.max(-1, ((bytes[offset] | bytes[offset + 1] << 8) - 1024) / 660))), buttons: [] }
+  return {
+    axes: [13, 16, 19, 22, 25].map((offset) =>
+      Math.min(1, Math.max(-1, ((bytes[offset] | (bytes[offset + 1] << 8)) - 1024) / 660))
+    ),
+    buttons: [],
+  }
 }
 
 export function hidInput(data: DataView): Input | null {
   if (data.byteLength !== 13) return null
   return {
-    axes: [3, 5, 7, 9, 11].map(offset => Math.min(1, Math.max(-1, data.getInt16(offset, true) / 660))),
-    buttons: Array.from({ length: 24 }, (_, index) => data.getUint8(index >> 3) >> (index & 7) & 1)
+    axes: [3, 5, 7, 9, 11].map((offset) => Math.min(1, Math.max(-1, data.getInt16(offset, true) / 660))),
+    buttons: Array.from({ length: 24 }, (_, index) => (data.getUint8(index >> 3) >> (index & 7)) & 1),
   }
 }

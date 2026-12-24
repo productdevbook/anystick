@@ -1,15 +1,30 @@
-import type { Input, Profile, Stick, StickRule, SwitchRule } from './profile.ts'
+import type { Input, Profile, Stick, StickRule, SwitchRule } from "./profile.ts"
 
-export type WizardStep = 'rest' | 'throttle-up' | 'throttle-down' | 'yaw-right' | 'pitch-forward' | 'roll-right' | `switch:${string}`
-export type WizardState = { step: WizardStep; number: number; count: number; release: boolean; held: number; profile: Profile | null }
+export type WizardStep =
+  | "rest"
+  | "throttle-up"
+  | "throttle-down"
+  | "yaw-right"
+  | "pitch-forward"
+  | "roll-right"
+  | `switch:${string}`
+export type WizardState = {
+  step: WizardStep
+  number: number
+  count: number
+  release: boolean
+  held: number
+  profile: Profile | null
+}
 
 const STILL = 0.06
 const REST_TIME = 700
 const HOLD_TIME = 450
 const SWITCH_TIME = 700
-const usable = (value: number | undefined): value is number => value !== undefined && Number.isFinite(value) && Math.abs(value) <= 1.05
+const usable = (value: number | undefined): value is number =>
+  value !== undefined && Number.isFinite(value) && Math.abs(value) <= 1.05
 
-type Candidate = { kind: 'axis' | 'button'; index: number; change: number }
+type Candidate = { kind: "axis" | "button"; index: number; change: number }
 
 export class Wizard {
   #steps: WizardStep[]
@@ -25,7 +40,15 @@ export class Wizard {
 
   constructor(switches: string[] = [], levels: Record<string, number> = {}) {
     this.#levels = levels
-    this.#steps = ['rest', 'throttle-up', 'throttle-down', 'yaw-right', 'pitch-forward', 'roll-right', ...switches.map(name => `switch:${name}` as const)]
+    this.#steps = [
+      "rest",
+      "throttle-up",
+      "throttle-down",
+      "yaw-right",
+      "pitch-forward",
+      "roll-right",
+      ...switches.map((name) => `switch:${name}` as const),
+    ]
   }
 
   get state(): WizardState {
@@ -36,12 +59,12 @@ export class Wizard {
       count: this.#steps.length,
       release: this.#release !== null,
       held: this.#held,
-      profile: done ? { sticks: this.#sticks as Record<Stick, StickRule>, switches: this.#switches } : null
+      profile: done ? { sticks: this.#sticks as Record<Stick, StickRule>, switches: this.#switches } : null,
     }
   }
 
   skip() {
-    if (this.#at < this.#steps.length && this.state.step.startsWith('switch:')) this.#next()
+    if (this.#at < this.#steps.length && this.state.step.startsWith("switch:")) this.#next()
   }
 
   feed(input: Input, time: number): WizardState {
@@ -53,13 +76,13 @@ export class Wizard {
       if (Math.abs(input.axes[axis] - center) < 0.2) this.#release = null
       return this.state
     }
-    if (step === 'rest') this.#rest(input, time)
-    else if (step === 'throttle-up') this.#push('throttle', input, time)
-    else if (step === 'throttle-down') this.#throttleDown(input, time)
-    else if (step === 'yaw-right') this.#push('yaw', input, time)
-    else if (step === 'pitch-forward') this.#push('pitch', input, time)
-    else if (step === 'roll-right') this.#push('roll', input, time)
-    else this.#switch(step.slice('switch:'.length), input, time)
+    if (step === "rest") this.#rest(input, time)
+    else if (step === "throttle-up") this.#push("throttle", input, time)
+    else if (step === "throttle-down") this.#throttleDown(input, time)
+    else if (step === "yaw-right") this.#push("yaw", input, time)
+    else if (step === "pitch-forward") this.#push("pitch", input, time)
+    else if (step === "roll-right") this.#push("roll", input, time)
+    else this.#switch(step.slice("switch:".length), input, time)
     return this.state
   }
 
@@ -68,24 +91,37 @@ export class Wizard {
     this.#steady = null
     this.#candidate = null
     this.#held = 0
-    if (this.#at < this.#steps.length && this.state.step.startsWith('switch:')) this.#base = null
+    if (this.#at < this.#steps.length && this.state.step.startsWith("switch:")) this.#base = null
   }
 
   #still(value: number[], time: number, duration: number) {
-    const moved = !this.#steady || value.length !== this.#steady.value.length || value.some((entry, index) => Math.abs(entry - this.#steady!.value[index]) > STILL)
+    const moved =
+      !this.#steady ||
+      value.length !== this.#steady.value.length ||
+      value.some((entry, index) => Math.abs(entry - this.#steady!.value[index]) > STILL)
     if (moved) this.#steady = { value, since: time }
     this.#held = Math.min(1, (time - this.#steady!.since) / duration)
     return this.#held === 1
   }
 
   #rest(input: Input, time: number) {
-    if (!this.#still(input.axes.map(value => usable(value) ? value : 0), time, REST_TIME)) return
+    if (
+      !this.#still(
+        input.axes.map((value) => (usable(value) ? value : 0)),
+        time,
+        REST_TIME
+      )
+    )
+      return
     this.#base = { axes: [...input.axes], buttons: [...input.buttons] }
     this.#next()
   }
 
   #usedAxes() {
-    return new Set([...Object.values(this.#sticks).map(rule => rule.axis), ...Object.values(this.#switches).flatMap(rule => 'axis' in rule ? [rule.axis] : [])])
+    return new Set([
+      ...Object.values(this.#sticks).map((rule) => rule.axis),
+      ...Object.values(this.#switches).flatMap((rule) => ("axis" in rule ? [rule.axis] : [])),
+    ])
   }
 
   #furthest(input: Input): Candidate | null {
@@ -94,7 +130,7 @@ export class Wizard {
     input.axes.forEach((value, index) => {
       const base = this.#base!.axes[index]
       if (used.has(index) || !usable(value) || !usable(base)) return
-      if (!best || Math.abs(value - base) > Math.abs(best.change)) best = { kind: 'axis', index, change: value - base }
+      if (!best || Math.abs(value - base) > Math.abs(best.change)) best = { kind: "axis", index, change: value - base }
     })
     return best
   }
@@ -110,7 +146,7 @@ export class Wizard {
     const center = this.#base!.axes[moved.index]
     this.#sticks[name] = { axis: moved.index, low: 2 * center - value, center, high: value }
     this.#next()
-    if (name !== 'throttle') this.#release = { axis: moved.index, center }
+    if (name !== "throttle") this.#release = { axis: moved.index, center }
   }
 
   #throttleDown(input: Input, time: number) {
@@ -135,24 +171,30 @@ export class Wizard {
     }
     if (!this.#candidate) {
       const axis = this.#furthest(input)
-      const taken = new Set(Object.values(this.#switches).flatMap(rule => 'button' in rule ? [rule.button] : []))
-      const button = input.buttons.findIndex((value, index) => !taken.has(index) && value > 0.5 !== (this.#base!.buttons[index] ?? 0) > 0.5)
-      if (button >= 0) this.#candidate = { kind: 'button', index: button, change: 1, since: time }
+      const taken = new Set(Object.values(this.#switches).flatMap((rule) => ("button" in rule ? [rule.button] : [])))
+      const button = input.buttons.findIndex(
+        (value, index) => !taken.has(index) && value > 0.5 !== (this.#base!.buttons[index] ?? 0) > 0.5
+      )
+      if (button >= 0) this.#candidate = { kind: "button", index: button, change: 1, since: time }
       else if (axis && Math.abs(axis.change) > 0.4) this.#candidate = { ...axis, since: time }
       return
     }
     const { kind, index, since } = this.#candidate
-    if (kind === 'axis' && Math.abs(input.axes[index] - this.#base.axes[index]) > Math.abs(this.#candidate.change)) this.#candidate.change = input.axes[index] - this.#base.axes[index]
+    if (kind === "axis" && Math.abs(input.axes[index] - this.#base.axes[index]) > Math.abs(this.#candidate.change))
+      this.#candidate.change = input.axes[index] - this.#base.axes[index]
     this.#held = Math.min(1, (time - since) / SWITCH_TIME)
     if (this.#held < 1) return
-    if (kind === 'button') {
+    if (kind === "button") {
       const rest = this.#base.buttons[index] > 0.5 ? 1 : 0
       this.#switches[name] = { button: index, rest, momentary: (input.buttons[index] > 0.5 ? 1 : 0) === rest }
     } else {
       const off = this.#base.axes[index]
       const momentary = Math.abs(input.axes[index] - off) < 0.2
       const side = off > 0 ? 1 : -1
-      this.#switches[name] = !momentary && this.#levels[name] > 2 ? { axis: index, off: side, on: -side } : { axis: index, off, on: off + this.#candidate.change, momentary }
+      this.#switches[name] =
+        !momentary && this.#levels[name] > 2
+          ? { axis: index, off: side, on: -side }
+          : { axis: index, off, on: off + this.#candidate.change, momentary }
     }
     this.#next()
   }
