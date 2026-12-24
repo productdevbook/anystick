@@ -1,3 +1,5 @@
+![anystick: a radio, a gamepad and a flight stick, all pushed to the right, and a drone that leans to the right](.github/cover.png)
+
 # anystick
 
 Any RC transmitter, gamepad or flight stick as throttle, yaw, pitch and roll in the browser. No dependencies.
