@@ -2,9 +2,26 @@
 
 # anystick
 
+[![npm version](https://img.shields.io/npm/v/anystick?style=flat&colorA=1D1D1D&colorB=FFC21A)](https://www.npmjs.com/package/anystick)
+[![npm downloads](https://img.shields.io/npm/dm/anystick?style=flat&colorA=1D1D1D&colorB=FFC21A)](https://www.npmjs.com/package/anystick)
+[![minified and gzipped size](https://img.shields.io/bundlejs/size/anystick?style=flat&colorA=1D1D1D&colorB=FFC21A)](https://bundlejs.com/?q=anystick)
+[![licence](https://img.shields.io/npm/l/anystick?style=flat&colorA=1D1D1D&colorB=FFC21A&label=licence)](https://github.com/productdevbook/anystick/blob/main/LICENSE)
+
 Any RC transmitter, gamepad or flight stick as throttle, yaw, pitch and roll in the browser. No dependencies.
 
 A radio does not say which stick is on which channel, and its owner can change it. So anystick knows the devices that can be known, and learns every other one with a short wizard.
+
+## Install
+
+```sh
+pnpm add anystick
+# or
+npm install anystick
+# or
+yarn add anystick
+# or
+bun add anystick
+```
 
 ## Devices
 
