@@ -67,6 +67,21 @@ The second argument of `Reader` says how many positions a switch has. A button t
 
 DJI remotes need a click the first time: call `controllers.pairHid()` or `controllers.pairSerial()` from a button. After that they reconnect alone.
 
+## Contributing
+
+Contributions are welcome: issues, ideas and pull requests.
+
+The most useful thing you can do is try your own radio, gamepad or flight stick and [open an issue](https://github.com/productdevbook/anystick/issues) that says what happened. Write the device name, your browser and system, and whether the wizard found the right sticks. Reports about DJI remotes help most, because nobody has tried them on real hardware here.
+
+To change the code:
+
+```sh
+pnpm install
+pnpm check
+```
+
+`pnpm check` checks the format, lint and types, then runs the tests and the build. Please run it before you open a pull request.
+
 ## Sources
 
 The code is written from scratch. The formats were learned from [EdgeTX](https://manual.edgetx.org/edgetx-how-to/joystick-mapping-information-for-game-developers), [fpv-web](https://github.com/rachmataditiya/fpv-web) (MIT) for the DJI FPV Remote Controller 3, and [RCSimBridge](https://github.com/reliasdomi/RCSimBridge) (MIT) for the DJI RC-N1.
