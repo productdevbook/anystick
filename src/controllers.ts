@@ -1,4 +1,5 @@
 import { askForSticks, FrameDecoder, hidInput, serialInput, simulatorMode } from "./dji.ts"
+import { describe, joystick, reader, type Collection, type HidReport } from "./hid.ts"
 import { djiSticks, type Input, type Profile, standardGamepad } from "./profile.ts"
 
 export type Controller = {
@@ -9,12 +10,15 @@ export type Controller = {
   product: number
   input: Input | null
   preset: Profile | null
+  mapping?: string
+  reports?: HidReport[]
 }
 
 type HidDevice = EventTarget & {
   vendorId: number
   productId: number
   productName: string
+  collections?: Collection[]
   opened: boolean
   open(): Promise<void>
 }
@@ -34,6 +38,7 @@ type Serial = EventTarget & { getPorts(): Promise<Port[]>; requestPort(options: 
 const EDGETX = { vendorId: 0x1209, productId: 0x4f54 }
 const DJI = 0x2ca3
 const DJI_FPV_3 = { vendorId: DJI, productId: 0x1021 }
+const FILTERS = [{ usagePage: 1, usage: 4 }, { usagePage: 1, usage: 5 }, EDGETX, DJI_FPV_3]
 const MOVED = 0.4
 
 const matches = (device: { vendorId: number; productId: number }, wanted: typeof EDGETX) =>
@@ -55,7 +60,11 @@ export function identify(id: string) {
   return { name: id, vendor: 0, product: 0 }
 }
 
+type Listener = (device: Controller, id: number, data: DataView) => void
+
 export class Controllers {
+  #listeners = new Set<Listener>()
+  #detach = new Map<object, () => void>()
   active: Controller | null = null
   #changed: () => void
   #failed: (error: Error) => void
@@ -76,6 +85,19 @@ export class Controllers {
     return (navigator as Navigator & { serial?: Serial }).serial
   }
 
+  get devices() {
+    return [...this.#opened.values(), ...this.#gamepads.values()].filter(
+      (device) => device.source !== "hid" || device.reports
+    )
+  }
+
+  onReport(listener: Listener) {
+    this.#listeners.add(listener)
+    return () => {
+      this.#listeners.delete(listener)
+    }
+  }
+
   start() {
     this.hid?.addEventListener("connect", (event) =>
       this.#try(this.#openHid((event as Event & { device: HidDevice }).device))
@@ -87,8 +109,8 @@ export class Controllers {
   }
 
   async pairHid() {
-    const [device] = await this.hid!.requestDevice({ filters: [EDGETX, DJI_FPV_3] })
-    if (device) await this.#openHid(device)
+    const devices = await this.hid!.requestDevice({ filters: FILTERS })
+    await Promise.all(devices.map((device) => this.#openHid(device)))
   }
 
   async pairSerial() {
@@ -156,15 +178,29 @@ export class Controllers {
 
   #gamepad(pad: Gamepad) {
     const { name, vendor, product } = identify(pad.id)
-    return this.#make("gamepad", pad.id, name, vendor, product, pad.mapping === "standard" ? standardGamepad : null)
+    const device = this.#make(
+      "gamepad",
+      pad.id,
+      name,
+      vendor,
+      product,
+      pad.mapping === "standard" ? standardGamepad : null
+    )
+    device.mapping = pad.mapping
+    return device
   }
 
   async #openHid(device: HidDevice) {
-    const decode = matches(device, EDGETX) ? edgetxInput : matches(device, DJI_FPV_3) ? hidInput : null
-    if (!decode || this.#opened.has(device)) return
+    const known = matches(device, EDGETX) ? edgetxInput : matches(device, DJI_FPV_3) ? hidInput : null
+    const collections = device.collections ?? []
+    const sticks = collections.filter(joystick)
+    if ((!known && !sticks.length) || this.#opened.has(device)) return
+    const reports = describe(sticks.length ? sticks : collections)
+    const composite = sticks.length > 0 && sticks.length < collections.length
+    const decode = known ?? reader(reports)
     const controller = this.#make(
       "hid",
-      device.productName,
+      known ? device.productName : [device.vendorId, device.productId, device.productName].join(":"),
       device.productName,
       device.vendorId,
       device.productId,
@@ -177,12 +213,21 @@ export class Controllers {
       this.#opened.delete(device)
       throw error
     }
-    device.addEventListener("inputreport", (event) => {
-      controller.input = decode((event as Event & { data: DataView }).data) ?? controller.input
-    })
+    if (this.#opened.get(device) !== controller) return
+    controller.reports = reports
+    const receive = (event: Event) => {
+      const { data, reportId = 0 } = event as Event & { data: DataView; reportId: number }
+      if (composite && !reports.some((report) => report.reportId === reportId)) return
+      controller.input = decode(data, reportId) ?? controller.input
+      this.#listeners.forEach((listener) => listener(controller, reportId, data))
+    }
+    this.#detach.set(device, () => device.removeEventListener("inputreport", receive))
+    device.addEventListener("inputreport", receive)
   }
 
   #close(device: object) {
+    this.#detach.get(device)?.()
+    this.#detach.delete(device)
     const controller = this.#opened.get(device)
     this.#opened.delete(device)
     if (controller) this.#forget(controller)

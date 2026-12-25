@@ -29,7 +29,7 @@ bun add anystick
 |---|---|---|
 | Xbox, PlayStation and other gamepads the browser calls "standard" | Gamepad API | None |
 | EdgeTX and OpenTX radios in USB Joystick mode | Gamepad API or WebHID | Wizard, once |
-| Other radios, simulator dongles and flight sticks that appear as a USB joystick | Gamepad API | Wizard, once |
+| Other radios, simulator dongles and flight sticks that appear as a USB joystick or gamepad | Gamepad API or WebHID | Wizard, once |
 | DJI FPV Remote Controller 3 | WebHID, Chrome and Edge | None for the sticks |
 | DJI RC-N1 | Web Serial, Chrome and Edge | None for the sticks, it sends no buttons |
 
@@ -82,7 +82,11 @@ The steps are `rest`, `throttle-up`, `throttle-down`, `yaw-right`, `pitch-forwar
 
 The second argument of `Reader` says how many positions a switch has. A button that springs back then steps through them, one press at a time.
 
-DJI remotes need a click the first time: call `controllers.pairHid()` or `controllers.pairSerial()` from a button. After that they reconnect alone.
+If `controllers.hid` is available, call `controllers.pairHid()` from a button. One picker offers joysticks, gamepads, EdgeTX radios and the DJI FPV Remote Controller 3. Use `controllers.pairSerial()` for the DJI RC-N1. On later visits `start()` reopens permitted devices. A direct input takes priority over a Gamepad entry with matching vendor and product IDs.
+
+For other joysticks and gamepads, anystick reads the browser’s HID input descriptions. It keeps axes and buttons in report order across report IDs, skips padding, scales signed and unsigned axes to −1…1 and maps each hat to four buttons in up, right, down, left order. EdgeTX and DJI keep their dedicated readers.
+
+For diagnostics, `controllers.devices` lists all sources after polling, including duplicate Gamepad entries and open HID devices with no decoded input yet. Gamepads expose `mapping`, HID devices expose `reports`. Call `const stop = controllers.onReport((device, reportId, data) => …)` to observe incoming HID DataViews and `stop()` to unsubscribe.
 
 ## Contributing
 
