@@ -30,23 +30,24 @@ export function frame(
   type: number,
   set: number,
   command: number,
-  payload: number[] = []
+  payload: number[] = [],
+  sequence = 0x34eb
 ) {
   const length = SMALLEST + payload.length
   const bytes = [START, length & 0xff, (length >> 8) | 0x04]
-  bytes.push(crc8(bytes, 3), sender, receiver, 0xeb, 0x34, type, set, command, ...payload)
+  bytes.push(crc8(bytes, 3), sender, receiver, sequence & 255, (sequence >>> 8) & 255, type, set, command, ...payload)
   const crc = crc16(bytes, bytes.length)
   return new Uint8Array([...bytes, crc & 0xff, crc >> 8])
 }
 
-export const simulatorMode = frame(0x0a, 0x06, 0x40, 0x06, 0x24, [1])
 export const askForSticks = frame(0x0a, 0x06, 0x40, 0x06, 0x01)
 
 export class FrameDecoder {
   #buffer: number[] = []
+  badChecksums = 0
 
   push(bytes: Iterable<number>): Uint8Array[] {
-    this.#buffer.push(...bytes)
+    for (const byte of bytes) this.#buffer.push(byte)
     const frames: Uint8Array[] = []
     for (;;) {
       const start = this.#buffer.indexOf(START)
@@ -64,18 +65,39 @@ export class FrameDecoder {
       if (this.#buffer.length < length) return frames
       if (crc16(this.#buffer, length - 2) === (this.#buffer[length - 2] | (this.#buffer[length - 1] << 8)))
         frames.push(new Uint8Array(this.#buffer.splice(0, length)))
-      else this.#buffer.shift()
+      else {
+        this.badChecksums++
+        this.#buffer.shift()
+      }
     }
   }
 }
 
+export const reply = (bytes: Uint8Array) => bytes[8] >= 0x80 && bytes[9] === 6
+
+export function scaledInput(raw: number[]): Input {
+  return { axes: raw.map((v) => Math.min(1, Math.max(-1, (v - 1024) / 660))), buttons: [] }
+}
+
+export function plausible(raw: number[]) {
+  return raw.every((v) => v > 0 && v < 2048)
+}
+
 export function serialInput(bytes: Uint8Array): Input | null {
-  if (bytes.length < 27 + 2 || bytes[9] !== 0x06 || bytes[10] !== 0x01) return null
+  if (bytes.length < 29 || bytes[9] !== 6 || bytes[10] !== 1) return null
+  const first = bytes.length === 32 ? 12 : 13
+  const raw = [0, 3, 6, 9, 12].map((offset) => bytes[first + offset] | (bytes[first + offset + 1] << 8))
+  return plausible(raw) ? scaledInput(raw) : null
+}
+
+export function serialControls(bytes: Uint8Array) {
+  if (bytes.length !== 58 || bytes[9] !== 6 || bytes[10] !== 0x27) return null
+  const mode = (bytes[28] >> 4) & 3,
+    code = bytes[29]
+  if (mode === 3) return null
   return {
-    axes: [13, 16, 19, 22, 25].map((offset) =>
-      Math.min(1, Math.max(-1, ((bytes[offset] | (bytes[offset + 1] << 8)) - 1024) / 660))
-    ),
-    buttons: [],
+    mode: mode - 1,
+    buttons: [(code & 0x60) === 0x60, code & 4, code & 0x81, code & 2].map((pressed) => (pressed ? 1 : 0)),
   }
 }
 

@@ -147,3 +147,88 @@ test("unsigned 32-bit ranges and button arrays", () => {
   assert.deepEqual(decode(bytes(255, 255, 255, 255, 0x31), 0), { axes: [1], buttons: [1, 0, 1] })
   assert.deepEqual(decode(bytes(0, 0, 0, 0, 0x02), 0), { axes: [-1], buttons: [0, 1, 0] })
 })
+
+test("flight picker keeps short accessories in diagnostics and counts flight axes separately from triggers", async () => {
+  const flight = (ids) =>
+    Object.assign(new EventTarget(), {
+      vendorId: 7,
+      productId: ids.length,
+      productName: "Yoke",
+      collections: [
+        {
+          usagePage: 2,
+          usage: 0x24,
+          inputReports: [{ reportId: 0, items: [{ ...axes(8, ...ids), usages: ids.map((i) => 0x20000 + i) }] }],
+        },
+      ],
+      async open() {
+        this.opened = true
+      },
+    })
+  const throttle = flight([0xbb, 0xc0, 0xbe, 0xb3])
+  const yoke = flight([0xb0, 0xb8, 0xba, 0xbb, 0xc0])
+  const hid = Object.assign(new EventTarget(), {
+    async requestDevice({ filters }) {
+      assert.ok(filters.every((f) => f.usagePage === 2))
+      return [throttle, yoke]
+    },
+  })
+  Object.defineProperty(navigator, "hid", { value: hid, configurable: true })
+  try {
+    const c = new Controllers(() => {}, assert.fail, { minimumAxes: 4 })
+    await c.pairFlightStick()
+    for (const device of [throttle, yoke]) {
+      device.dispatchEvent(Object.assign(new Event("inputreport"), { reportId: 0, data: bytes(255, 0, 0, 255, 255) }))
+      c.poll()
+      if (device === throttle) assert.equal(c.active, null)
+    }
+    assert.equal(c.devices.length, 2)
+    assert.equal(c.devices[0].input.axes.length, 1)
+    assert.deepEqual(c.active.input, { axes: [1, -1, -1, 1], buttons: [1] })
+  } finally {
+    delete navigator.hid
+  }
+})
+
+test("FPV 3 matches by HID ID alone, keeps raw reports and requires exactly 13 bytes", async (t) => {
+  const device = Object.assign(new EventTarget(), {
+    vendorId: 0x2ca3,
+    productId: 0x1021,
+    productName: "",
+    async open() {
+      this.opened = true
+    },
+  })
+  const hid = {
+    async requestDevice({ filters }) {
+      assert.ok(filters.some((f) => f.vendorId === device.vendorId && f.productId === device.productId))
+      return [device]
+    },
+  }
+  Object.defineProperty(navigator, "hid", { value: hid, configurable: true })
+  t.after(() => {
+    delete navigator.hid
+  })
+  const c = new Controllers(() => {})
+  const reports = []
+  c.onReport((_, id, data) => reports.push([id, data.byteLength]))
+  await c.pairHid()
+  assert.equal(device.opened, true)
+  const report = (length) => {
+    const data = new DataView(new ArrayBuffer(length))
+    data.setInt16(3, -660, true)
+    device.dispatchEvent(Object.assign(new Event("inputreport"), { reportId: 7, data }))
+    c.poll()
+  }
+  report(12)
+  report(14)
+  assert.equal(c.active, null)
+  report(13)
+  assert.deepEqual(c.active.input.axes, [-1, 0, 0, 0, 0])
+  assert.equal(c.active.key, "hid||" + navigator.platform)
+  assert.deepEqual(reports, [
+    [7, 12],
+    [7, 14],
+    [7, 13],
+  ])
+})

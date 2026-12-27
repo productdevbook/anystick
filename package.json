@@ -12,7 +12,9 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "SOURCES.md",
+    "THIRD_PARTY_NOTICES.txt"
   ],
   "packageManager": "pnpm@12.3.4",
   "scripts": {
@@ -45,6 +47,7 @@
     "fpv",
     "drone",
     "webhid",
+    "webusb",
     "web-serial"
   ]
 }
