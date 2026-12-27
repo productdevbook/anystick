@@ -66,7 +66,7 @@ function bits(data: DataView, offset: number, size: number, signed: boolean) {
 
 type Field = (data: DataView) => void
 
-export function reader(reports: HidReport[]) {
+export function reader(reports: HidReport[], flight = false) {
   const axes: number[] = []
   const buttons: number[] = []
   const decoders = new Map<number, (data: DataView) => boolean>()
@@ -104,7 +104,8 @@ export function reader(reports: HidReport[]) {
         const page = usage >>> 16
         const id = usage & 0xffff
         const scaled = (data: DataView) => Math.max(0, Math.min(1, (value(data, i) - low) / (high - low || 1)))
-        if (page === 9 || (page === 1 && id >= 0x90 && id <= 0x93)) {
+        const flightButton = flight && page === 2 && [0xb3, 0xb4, 0xb7, 0xbc, 0xbd, 0xbe, 0xc0, 0xc1, 0xc2].includes(id)
+        if (flightButton || page === 9 || (page === 1 && id >= 0x90 && id <= 0x93)) {
           const index = buttons.push(0) - 1
           fields.push((data) => {
             buttons[index] = scaled(data)

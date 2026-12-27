@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>DJI screen remote · anystick</title>
+  <style>
+    body {
+      max-width: 34rem;
+      margin: 8vh auto;
+      padding: 0 1rem;
+      font: 1rem/1.5 system-ui;
+      color: #20232a;
+    }
+    button {
+      background: #ffc21a;
+      border: 0;
+      border-radius: 0.4rem;
+      padding: 0.6em 1em;
+      font: inherit;
+      font-weight: 600;
+    }
+    section div {
+      display: grid;
+      grid-template-columns: 7rem 1fr 4rem;
+      align-items: center;
+      padding: 0.5rem 0;
+      border-bottom: 1px solid #ddd;
+    }
+    meter {
+      width: 100%;
+    }
+    output {
+      grid-column: 3;
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+    }
+  </style>
+  <main>
+    <h1>DJI screen remote</h1>
+    <p>Leave the aircraft off. Move one stick at a time, then turn each dial.</p>
+    <button disabled>Choose remote</button>
+    <p role="status">Waiting for the library</p>
+    <section aria-label="Mode 2 readings"></section>
+    <p>Right and up are positive. Throttle reads 0.50 at centre. Dial signs are raw.</p>
+  </main>
+  <script type="module">
+    import { Controllers, Reader, djiSticks } from "../dist/index.js"
+
+    const status = document.querySelector("[role=status]")
+    const button = document.querySelector("button")
+    const reader = new Reader(djiSticks)
+    const fields = ["Roll", "Pitch", "Throttle", "Yaw", "Left dial", "Right dial"].map((name) => {
+      const row = document.createElement("div")
+      const meter = document.createElement("meter")
+      const output = document.createElement("output")
+      meter.setAttribute("aria-label", name)
+      meter.min = name === "Throttle" ? 0 : -1
+      row.append(name, meter, output)
+      document.querySelector("section").append(row)
+      return (value) => {
+        meter.hidden = value == null
+        meter.value = value ?? 0
+        output.value = value?.toFixed(2) ?? "—"
+      }
+    })
+    let message = "Choose a remote or reconnect a permitted one."
+    function failed(error) {
+      message = error.name + " · " + error.message
+    }
+    const controllers = new Controllers(() => {}, failed)
+    if (controllers.usb) {
+      button.disabled = false
+      button.onclick = () => {
+        message = "Waiting for a remote"
+        controllers.pairScreen().catch(failed)
+      }
+      controllers.start()
+    } else message = "WebUSB unavailable. Use Chrome or Edge on localhost."
+    let previous = null
+    function update() {
+      controllers.poll()
+      const device = controllers.devices.find((d) => d.source === "usb")
+      const input = device?.input
+      if (input) message = "Waiting for fresh sticks"
+      status.textContent = input ? device.name + " · 2ca3:" + device.product.toString(16) : message
+      if (previous !== input) {
+        const { roll, pitch, throttle, yaw } = input ? reader.read(input) : {}
+        const values = [roll, pitch, throttle, yaw, input?.axes[4], input?.axes[5]]
+        fields.forEach((show, i) => show(values[i]))
+        previous = input
+      }
+      requestAnimationFrame(update)
+    }
+    update()
+  </script>
+</html>

@@ -1,5 +1,8 @@
-import { connectScreen, screenFilters, type ScreenDevice } from "./screen.ts"
-import { askForSticks, FrameDecoder, hidInput, serialInput, simulatorMode } from "./dji.ts"
+import { connectScreen, screenFilters, isScreen, type ScreenDevice } from "./screen.ts"
+import { hidInput } from "./dji.ts"
+import { connectSerial, serialFilter, serialPort, type Port } from "./serial.ts"
+import { ControllerError, disconnected, failure, noAnswer, pick } from "./errors.ts"
+import { staleAfter, type Sample } from "./poll.ts"
 import { describe, joystick, reader, type Collection, type HidReport } from "./hid.ts"
 import { djiSticks, type Input, type Profile, standardGamepad } from "./profile.ts"
 
@@ -27,16 +30,12 @@ type Hid = EventTarget & {
   getDevices(): Promise<HidDevice[]>
   requestDevice(options: { filters: object[] }): Promise<HidDevice[]>
 }
-type Port = {
-  open(options: { baudRate: number }): Promise<void>
-  close(): Promise<void>
-  getInfo(): { usbVendorId?: number; usbProductId?: number }
-  readable: ReadableStream<Uint8Array> | null
-  writable: WritableStream<Uint8Array> | null
-}
 type Serial = EventTarget & { getPorts(): Promise<Port[]>; requestPort(options: { filters: object[] }): Promise<Port> }
 
-type USB = EventTarget & { requestDevice(options: { filters: object[] }): Promise<ScreenDevice> }
+type USB = EventTarget & {
+  getDevices(): Promise<ScreenDevice[]>
+  requestDevice(options: { filters: object[] }): Promise<ScreenDevice>
+}
 const FLIGHT = [1, 4, 9, 10, 0x20, 0x21, 0x24].map((usage) => ({ usagePage: 2, usage }))
 const EDGETX = { vendorId: 0x1209, productId: 0x4f54 }
 const DJI = 0x2ca3
@@ -65,18 +64,28 @@ export function identify(id: string) {
 
 type Listener = (device: Controller, id: number, data: DataView) => void
 
+export type ControllerOptions = { minimumAxes?: number }
+
 export class Controllers {
+  #started = false
+  #silent = new WeakSet<Port>()
+  #sessions = new Map<object, Promise<void>>()
+  #fresh = new Map<Controller, number>()
   #listeners = new Set<Listener>()
   #detach = new Map<object, () => void>()
   active: Controller | null = null
   #changed: () => void
-  #failed: (error: Error) => void
+  #failed: (error: ControllerError) => void
   #opened = new Map<object, Controller>()
   #gamepads = new Map<number, Controller>()
   #seen = new Map<Controller, number[]>()
 
   #minimumAxes: number
-  constructor(changed: () => void, failed: (error: Error) => void = () => {}, options: { minimumAxes?: number } = {}) {
+  constructor(
+    changed: () => void,
+    failed: (error: ControllerError) => void = () => {},
+    options: ControllerOptions = {}
+  ) {
     this.#minimumAxes = options.minimumAxes ?? 0
     this.#changed = changed
     this.#failed = failed
@@ -90,7 +99,7 @@ export class Controllers {
     return (navigator as Navigator & { usb?: USB }).usb
   }
 
-  get serial() {
+  get serial(): Serial | undefined {
     return (navigator as Navigator & { serial?: Serial }).serial
   }
 
@@ -108,76 +117,177 @@ export class Controllers {
   }
 
   start() {
+    if (this.#started) return
+    this.#started = true
     this.hid?.addEventListener("connect", (event) =>
       this.#try(this.#openHid((event as Event & { device: HidDevice }).device))
     )
     this.hid?.addEventListener("disconnect", (event) => this.#close((event as Event & { device: HidDevice }).device))
-    this.serial?.addEventListener("connect", (event) => this.#try(this.#openSerial(event.target as unknown as Port)))
-    this.#try(this.hid?.getDevices().then((devices) => Promise.all(devices.map((device) => this.#openHid(device)))))
-    this.#try(this.serial?.getPorts().then((ports) => Promise.all(ports.map((port) => this.#openSerial(port)))))
+    this.#try(this.hid?.getDevices().then((devices) => devices.forEach((device) => this.#try(this.#openHid(device)))))
+    const screen = (device: ScreenDevice) => {
+      if (!globalThis.document?.hidden && isScreen(device) && !this.#opened.has(device))
+        this.#try(this.#openScreen(device))
+    }
+    const serial = (port: Port) => {
+      if (globalThis.document?.hidden || this.#opened.has(port) || this.#silent.has(port) || !serialPort(port)) return
+      this.#try(this.#openSerial(port, true))
+    }
+    this.usb?.addEventListener("connect", (event) => screen((event as Event & { device: ScreenDevice }).device))
+    this.serial?.addEventListener("connect", (event) => {
+      const port = event.target as unknown as Port
+      this.#silent.delete(port)
+      serial(port)
+    })
+    const resume = () => {
+      if (globalThis.document?.hidden) return
+      this.#try(this.usb?.getDevices?.().then((devices) => devices.forEach(screen)))
+      this.#try(this.serial?.getPorts?.().then((ports) => ports.forEach(serial)))
+    }
+    globalThis.document?.addEventListener("visibilitychange", resume)
+    globalThis.addEventListener?.("pageshow", (event) => {
+      if (event.persisted) resume()
+    })
+    resume()
   }
 
   async pairHid() {
-    const devices = await this.hid!.requestDevice({ filters: FILTERS })
-    await Promise.all(devices.map((device) => this.#openHid(device)))
+    await this.#pairHid(FILTERS)
   }
 
   async pairFlightStick() {
-    const devices = await this.hid!.requestDevice({ filters: FLIGHT })
+    await this.#pairHid(FLIGHT)
+  }
+
+  async #pairHid(filters: object[]) {
+    const devices = await pick(() => this.hid!.requestDevice({ filters }))
     await Promise.all(devices.map((device) => this.#openHid(device)))
   }
 
   async pairScreen() {
-    const usb = this.usb!
-    const device = await usb.requestDevice({ filters: screenFilters })
-    if (this.#opened.has(device)) return
-    const name = device.productName || "DJI RC"
-    const controller = this.#make(
-      "usb",
-      [device.vendorId, device.productId, name].join(":"),
-      name,
-      device.vendorId,
-      device.productId,
-      djiSticks
-    )
-    const abort = new AbortController()
-    const close = () => this.#close(device)
-    const unplug = (event: Event) => {
-      if ((event as Event & { device: ScreenDevice }).device === device) close()
+    const device = await pick(() => this.usb!.requestDevice({ filters: screenFilters }))
+    if (!isScreen(device)) {
+      if (/virtual joystick/i.test(device.productName ?? ""))
+        throw new ControllerError("UseJoystickError", "Select the virtual joystick with pairHid()")
+      throw noAnswer()
     }
-    this.#opened.set(device, controller)
-    usb.addEventListener("disconnect", unplug)
-    globalThis.addEventListener?.("pagehide", close)
-    this.#detach.set(device, () => {
-      controller.input = null
-      abort.abort()
-      usb.removeEventListener("disconnect", unplug)
-      globalThis.removeEventListener?.("pagehide", close)
-    })
-    try {
-      await connectScreen(
-        device,
-        abort.signal,
-        (input) => {
-          controller.input = input
-        },
-        () => {
-          controller.input = null
-          this.#forget(controller)
-        }
-      )
-    } catch (error) {
-      if (!abort.signal.aborted) throw error
-    } finally {
-      if (this.#opened.get(device) === controller) close()
-    }
+    await this.#openScreen(device)
   }
 
   async pairSerial() {
-    await this.#openSerial(await this.serial!.requestPort({ filters: [{ usbVendorId: DJI }] }))
+    const port = await pick(() => this.serial!.requestPort({ filters: [serialFilter] }))
+    if (!serialPort(port)) throw noAnswer()
+    this.#silent.delete(port)
+    await this.#openSerial(port)
+  }
+
+  #openScreen(device: ScreenDevice) {
+    const name = device.productName || (device.productId === 0x1021 ? "DJI RC 2" : "DJI RC")
+    const id = [device.vendorId, device.productId, name].join(":")
+    return this.#stream(
+      device,
+      this.usb!,
+      this.#make("usb", id, name, DJI, device.productId, djiSticks),
+      (signal, sample, stale) => connectScreen(device, signal, sample, stale)
+    )
+  }
+
+  async #openSerial(port: Port, automatic = false) {
+    const controller = this.#make("serial", "DJI RC-N", "DJI RC-N", DJI, serialFilter.usbProductId, djiSticks)
+    // The Log and Protocol ports share an ID. Don't keep probing a silent sibling.
+    let answered = false
+    const silentSibling = () =>
+      automatic &&
+      !answered &&
+      [...this.#opened.values()].some((c) => c !== controller && c.source === "serial" && c.input)
+    try {
+      await this.#stream(port, this.serial!, controller, (signal, sample, stale) =>
+        connectSerial(
+          port,
+          signal,
+          (input) => {
+            answered = true
+            sample(input)
+          },
+          stale,
+          silentSibling
+        )
+      )
+    } catch (error) {
+      if (!(error instanceof ControllerError) || error.name !== "NoAnswerError" || !silentSibling()) throw error
+      this.#silent.add(port)
+    }
+  }
+
+  async #stream(
+    device: object,
+    bus: EventTarget,
+    controller: Controller,
+    connect: (signal: AbortSignal, sample: Sample, stale: () => void) => Promise<void>
+  ): Promise<void> {
+    const previous = this.#sessions.get(device)
+    if (previous) {
+      if (this.#opened.has(device)) return previous
+      await previous.catch(() => {})
+      return this.#stream(device, bus, controller, connect)
+    }
+    // Pairing also works without start(). In that case resume just this device.
+    const resume = () => {
+      if (document.hidden) return
+      document.removeEventListener("visibilitychange", resume)
+      if (!this.#started) this.#try(this.#stream(device, bus, controller, connect))
+    }
+    const hide = () => {
+      if (!document.hidden) return
+      this.#close(device)
+      if (!this.#started) document.addEventListener("visibilitychange", resume)
+    }
+    if (globalThis.document?.hidden) return hide()
+    const abort = new AbortController()
+    const close = () => this.#close(device)
+    const unplug = (event: Event) => {
+      if (((event as Event & { device?: object }).device ?? event.target) !== device) return
+      close()
+      this.#failed(disconnected())
+    }
+    this.#opened.set(device, controller)
+    bus.addEventListener("disconnect", unplug)
+    globalThis.addEventListener?.("pagehide", close)
+    globalThis.document?.addEventListener("visibilitychange", hide)
+    this.#detach.set(device, () => {
+      abort.abort()
+      this.#fresh.delete(controller)
+      controller.input = null
+      bus.removeEventListener("disconnect", unplug)
+      globalThis.removeEventListener?.("pagehide", close)
+      globalThis.document?.removeEventListener("visibilitychange", hide)
+    })
+    const session = connect(
+      abort.signal,
+      (input) => {
+        this.#fresh.set(controller, performance.now())
+        controller.input = input
+      },
+      () => this.#stale(controller)
+    )
+      .catch((error) => {
+        if (!abort.signal.aborted) throw failure(error, "transfer")
+      })
+      .finally(() => {
+        this.#sessions.delete(device)
+        close()
+      })
+    this.#sessions.set(device, session)
+    return session
+  }
+
+  #stale(controller: Controller) {
+    this.#fresh.delete(controller)
+    controller.input = null
+    this.#forget(controller)
   }
 
   poll() {
+    for (const [controller, time] of this.#fresh) if (performance.now() - time >= staleAfter) this.#stale(controller)
     const pads = navigator.getGamepads?.() ?? []
     for (const [index, controller] of this.#gamepads) {
       if (pads[index]?.connected && pads[index].id === controller.key.split("|")[1]) continue
@@ -198,15 +308,18 @@ export class Controllers {
     const others = [...this.#gamepads.values()].filter(
       (pad) =>
         usable(pad) &&
-        !direct.some((controller) => controller.vendor === pad.vendor && controller.product === pad.product)
+        !direct.some(
+          (controller) =>
+            controller.vendor === pad.vendor && controller.product === pad.product && controller.source !== "usb"
+        )
     )
-    for (const controller of [...direct, ...others]) if (this.#moved(controller)) this.#activate(controller)
-    if (this.active && ![...direct, ...others].includes(this.active)) this.#activate(direct[0] ?? others[0] ?? null)
-    if (!this.active && direct.length + others.length) this.#activate(direct[0] ?? others[0])
+    const candidates = [...direct, ...others]
+    for (const controller of candidates) if (this.#moved(controller)) this.#activate(controller)
+    if (!this.active || !candidates.includes(this.active)) this.#activate(candidates[0] ?? null)
   }
 
   #try(work?: Promise<unknown>) {
-    work?.catch(this.#failed)
+    work?.catch((error) => this.#failed(failure(error, "open")))
   }
 
   #activate(controller: Controller | null) {
@@ -254,15 +367,17 @@ export class Controllers {
   }
 
   async #openHid(device: HidDevice) {
-    const known = matches(device, EDGETX) ? edgetxInput : matches(device, DJI_FPV_3) ? hidInput : null
     const collections = device.collections ?? []
-    const sticks = collections.filter(
-      (c) => joystick(c) || FLIGHT.some((f) => c.usagePage === f.usagePage && c.usage === f.usage)
-    )
+    const known = matches(device, EDGETX) ? edgetxInput : matches(device, DJI_FPV_3) ? hidInput : null
+    const generic = collections.some(joystick)
+    const sticks =
+      generic || known
+        ? collections.filter(joystick)
+        : collections.filter((c) => FLIGHT.some((f) => c.usagePage === f.usagePage && c.usage === f.usage))
     if ((!known && !sticks.length) || this.#opened.has(device)) return
     const reports = describe(sticks.length ? sticks : collections)
     const composite = sticks.length > 0 && sticks.length < collections.length
-    const decode = known ?? reader(reports)
+    const decode = known ?? reader(reports, !generic)
     const controller = this.#make(
       "hid",
       known ? device.productName : [device.vendorId, device.productId, device.productName].join(":"),
@@ -276,7 +391,7 @@ export class Controllers {
       if (!device.opened) await device.open()
     } catch (error) {
       this.#opened.delete(device)
-      throw error
+      throw failure(error, "open")
     }
     if (this.#opened.get(device) !== controller) return
     controller.reports = reports
@@ -286,17 +401,7 @@ export class Controllers {
       controller.input = decode(data, reportId) ?? controller.input
       this.#listeners.forEach((listener) => listener(controller, reportId, data))
     }
-    const timer =
-      this.#minimumAxes && !known && !collections.some(joystick)
-        ? setTimeout(() => {
-            if ((controller.input?.axes.length ?? 0) < this.#minimumAxes) {
-              this.#close(device)
-              this.#failed(Object.assign(new Error("Not enough axes"), { name: "UseJoystickError" }))
-            }
-          }, 10000)
-        : undefined
     this.#detach.set(device, () => {
-      clearTimeout(timer)
       device.removeEventListener("inputreport", receive)
     })
     device.addEventListener("inputreport", receive)
@@ -308,49 +413,5 @@ export class Controllers {
     const controller = this.#opened.get(device)
     this.#opened.delete(device)
     if (controller) this.#forget(controller)
-  }
-
-  async #openSerial(port: Port) {
-    const { usbVendorId, usbProductId } = port.getInfo()
-    if (usbVendorId !== DJI || this.#opened.has(port)) return
-    const controller = this.#make("serial", "DJI RC-N", "DJI RC-N", DJI, usbProductId ?? 0, djiSticks)
-    this.#opened.set(port, controller)
-    let writer: WritableStreamDefaultWriter<Uint8Array> | undefined
-    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
-    let timer: ReturnType<typeof setInterval> | undefined
-    try {
-      await port.open({ baudRate: 115200 })
-      writer = port.writable!.getWriter()
-      reader = port.readable!.getReader()
-      const send = (bytes: Uint8Array) => {
-        writer!.write(bytes).catch(() => {})
-      }
-      const decoder = new FrameDecoder()
-      let answered = performance.now()
-      send(simulatorMode)
-      send(askForSticks)
-      timer = setInterval(() => {
-        if (performance.now() - answered > 3000) reader!.cancel().catch(() => {})
-        else send(askForSticks)
-      }, 50)
-      for (;;) {
-        const { value, done } = await reader.read()
-        if (done) break
-        for (const bytes of decoder.push(value)) {
-          const input = serialInput(bytes)
-          if (!input) continue
-          controller.input = input
-          answered = performance.now()
-          send(askForSticks)
-        }
-      }
-      if (!controller.input) throw Object.assign(new Error("The remote did not answer"), { name: "NoAnswerError" })
-    } finally {
-      clearInterval(timer)
-      this.#close(port)
-      reader?.releaseLock()
-      writer?.releaseLock()
-      await port.close().catch(() => {})
-    }
   }
 }
