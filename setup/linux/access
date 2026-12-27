@@ -1,0 +1,80 @@
+#!/bin/sh
+set -eu
+export LC_ALL=C
+target=/etc/udev/rules.d/71-anystick.rules
+root=/sys/bus/usb/devices
+stop() { echo "$*" >&2; exit 1; }
+
+case "${1:-}" in
+    preview) root=${2:-$root} ;;
+    install|remove)
+        if [ "$#" != 1 ] || [ "$(id -u)" != 0 ]; then stop "Use sudo sh access $1"; fi
+        ;;
+    *) stop "Use sh access preview, install or remove" ;;
+esac
+
+render() {
+    case "$1" in 1021|1023) ;; *) stop "Unsupported product" ;; esac
+    case "$2" in ''|*[!a-zA-Z0-9._-]*) stop "Missing or unusual serial number" ;; esac
+    printf 'SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="2ca3", ATTR{idProduct}=="%s", ATTR{serial}=="%s", ENV{ID_USB_INTERFACES}=="*:ff4301:*", TAG+="uaccess"\n' "$1" "$2"
+}
+
+detect() {
+    found=
+    for usb in "$root"/*; do
+        [ -r "$usb/idVendor" ] || continue
+        [ "$(cat "$usb/idVendor")" = 2ca3 ] || continue
+        [ -z "$found" ] || stop "Connect only one DJI device"
+        found=$usb
+    done
+    [ -n "$found" ] || stop "No DJI remote found. Check the data cable"
+    pid=$(cat "$found/idProduct")
+    case "$pid" in
+        1021) model="DJI RC 2" number=0 out=01 in=81 ;;
+        1023) model="DJI RC (RM330)" number=1 out=02 in=83 ;;
+        *) stop "Only DJI RC 2 and RC (RM330) are supported" ;;
+    esac
+    if grep -qi 'virtual joystick' "$found/product" 2>/dev/null; then stop "Wrong USB mode"; fi
+    serial=$(cat "$found/serial") || stop "No USB serial. Cannot restrict access to this unit"
+    port=$found/${found##*/}:$(cat "$found/bConfigurationValue").$number
+    { [ "$(cat "$port/bInterfaceNumber")" = "0$number" ] &&
+        [ "$(cat "$port/bInterfaceClass")" = ff ] &&
+        [ "$(cat "$port/bInterfaceSubClass")" = 43 ] &&
+        [ "$(cat "$port/bInterfaceProtocol")" = 01 ]; } ||
+        stop "The control interface does not match this remote"
+    for addr in "$out" "$in"; do
+        ep=$port/ep_$addr
+        { [ "$(cat "$ep/type")" = Bulk ] && [ "$(cat "$ep/bEndpointAddress")" = "$addr" ]; } ||
+            stop "The USB endpoints do not match this remote"
+    done
+    { [ "$(cat "$found/idVendor")" = 2ca3 ] && [ "$(cat "$found/idProduct")" = "$pid" ] &&
+        [ "$(cat "$found/serial")" = "$serial" ]; } || stop "Remote changed"
+    printf 'Found %s on USB interface %s. Keep the serial number private.\n' "$model" "$number" >&2
+    render "$pid" "$serial"
+}
+
+if [ "$1" = remove ]; then
+    if [ ! -f "$target" ] || [ -L "$target" ]; then stop "No regular AnyStick rule found"; fi
+    pid=$(sed -n 's/.*ATTR{idProduct}=="\([^"]*\)".*/\1/p' "$target")
+    serial=$(sed -n 's/.*ATTR{serial}=="\([^"]*\)".*/\1/p' "$target")
+    expected=$(render "$pid" "$serial")
+    printf "%s\n" "$expected" | cmp -s - "$target" || stop "Refusing to remove a modified rule"
+    rm -- "$target"
+else
+    rule=$(detect)
+    printf '%s\n' "$rule"
+    [ "$1" = install ] || exit 0
+    [ -d /run/systemd/seats ] || stop "No running systemd seat manager"
+    echo "Grants the active desktop user access to this entire USB device. Type YES to install."
+    read -r answer
+    [ "$answer" = YES ] || stop "Cancelled"
+    current=$(detect)
+    [ "$current" = "$rule" ] || stop "Remote changed"
+    tmp=$(mktemp /etc/udev/rules.d/.anystick.XXXXXX)
+    trap 'rm -f -- "$tmp"' EXIT
+    printf '%s\n' "$rule" > "$tmp"
+    chmod 644 "$tmp"
+    ln -T "$tmp" "$target" || stop "Existing rule or link error. Nothing replaced"
+fi
+udevadm control --reload-rules || stop "Rule changed. Reload failed. Restart before testing"
+echo "Reconnect the remote."

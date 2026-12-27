@@ -1,0 +1,81 @@
+name: USB setup
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "setup/**"
+      - ".github/workflows/windows.yml"
+  push:
+    branches: ["**"]
+    tags: ["setup-v*"]
+    paths:
+      - "setup/**"
+      - ".github/workflows/windows.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and inspect without installing a driver
+        shell: cmd
+        working-directory: setup/windows
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSROOT=%%i"
+          call "%VSROOT%\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64 || exit /b 1
+          cl /std:c17 /utf-8 /W4 /O2 /MT /Fe:anystick-usb-setup.exe rc-usb.c setupapi.lib cfgmgr32.lib advapi32.lib ole32.lib winusb.lib /link /dependentloadflag:0x800 /MANIFEST:EMBED /MANIFESTUAC:"level='requireAdministrator' uiAccess='false'" || exit /b 1
+          mt.exe -nologo "-inputresource:anystick-usb-setup.exe;#1" -out:embedded.manifest || exit /b 1
+          findstr /C:"requireAdministrator" embedded.manifest >nul || exit /b 1
+          anystick-usb-setup.exe simulate || exit /b 1
+          anystick-usb-setup.exe probe || exit /b 1
+          anystick-usb-setup.exe check || exit /b 1
+      - name: Package the exact tested executable and LF-only script
+        shell: bash
+        run: |
+          mkdir bundle
+          cp setup/windows/anystick-usb-setup.exe bundle/
+          git show HEAD:setup/linux/access > bundle/access
+          cd bundle
+          sha256sum anystick-usb-setup.exe access > SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: anystick-usb-setup
+          path: bundle/
+          if-no-files-found: error
+
+  prerelease:
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/setup-v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: anystick-usb-setup
+      - run: |
+          sha256sum --check SHA256SUMS
+          sh -n access
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          create-storage-record: false
+          subject-path: |
+            anystick-usb-setup.exe
+            access
+            SHA256SUMS
+      - name: Publish experimental USB setup
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" anystick-usb-setup.exe access SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
+            --title "AnyStick USB setup $TAG (experimental)" \
+            --notes "Try the browser first. The Windows x64 helper is unsigned. Read https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/setup/README.md before running either file."
