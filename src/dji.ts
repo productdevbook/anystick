@@ -30,11 +30,12 @@ export function frame(
   type: number,
   set: number,
   command: number,
-  payload: number[] = []
+  payload: number[] = [],
+  sequence = 0x34eb
 ) {
   const length = SMALLEST + payload.length
   const bytes = [START, length & 0xff, (length >> 8) | 0x04]
-  bytes.push(crc8(bytes, 3), sender, receiver, 0xeb, 0x34, type, set, command, ...payload)
+  bytes.push(crc8(bytes, 3), sender, receiver, sequence & 255, (sequence >>> 8) & 255, type, set, command, ...payload)
   const crc = crc16(bytes, bytes.length)
   return new Uint8Array([...bytes, crc & 0xff, crc >> 8])
 }
@@ -44,6 +45,7 @@ export const askForSticks = frame(0x0a, 0x06, 0x40, 0x06, 0x01)
 
 export class FrameDecoder {
   #buffer: number[] = []
+  badChecksums = 0
 
   push(bytes: Iterable<number>): Uint8Array[] {
     this.#buffer.push(...bytes)
@@ -64,7 +66,10 @@ export class FrameDecoder {
       if (this.#buffer.length < length) return frames
       if (crc16(this.#buffer, length - 2) === (this.#buffer[length - 2] | (this.#buffer[length - 1] << 8)))
         frames.push(new Uint8Array(this.#buffer.splice(0, length)))
-      else this.#buffer.shift()
+      else {
+        this.badChecksums++
+        this.#buffer.shift()
+      }
     }
   }
 }

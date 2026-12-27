@@ -1,3 +1,4 @@
+import { connectScreen, screenFilters, type ScreenDevice } from "./screen.ts"
 import { askForSticks, FrameDecoder, hidInput, serialInput, simulatorMode } from "./dji.ts"
 import { describe, joystick, reader, type Collection, type HidReport } from "./hid.ts"
 import { djiSticks, type Input, type Profile, standardGamepad } from "./profile.ts"
@@ -5,7 +6,7 @@ import { djiSticks, type Input, type Profile, standardGamepad } from "./profile.
 export type Controller = {
   key: string
   name: string
-  source: "gamepad" | "hid" | "serial"
+  source: "gamepad" | "hid" | "serial" | "usb"
   vendor: number
   product: number
   input: Input | null
@@ -35,6 +36,8 @@ type Port = {
 }
 type Serial = EventTarget & { getPorts(): Promise<Port[]>; requestPort(options: { filters: object[] }): Promise<Port> }
 
+type USB = EventTarget & { requestDevice(options: { filters: object[] }): Promise<ScreenDevice> }
+const FLIGHT = [1, 4, 9, 10, 0x20, 0x21, 0x24].map((usage) => ({ usagePage: 2, usage }))
 const EDGETX = { vendorId: 0x1209, productId: 0x4f54 }
 const DJI = 0x2ca3
 const DJI_FPV_3 = { vendorId: DJI, productId: 0x1021 }
@@ -72,13 +75,19 @@ export class Controllers {
   #gamepads = new Map<number, Controller>()
   #seen = new Map<Controller, number[]>()
 
-  constructor(changed: () => void, failed: (error: Error) => void = () => {}) {
+  #minimumAxes: number
+  constructor(changed: () => void, failed: (error: Error) => void = () => {}, options: { minimumAxes?: number } = {}) {
+    this.#minimumAxes = options.minimumAxes ?? 0
     this.#changed = changed
     this.#failed = failed
   }
 
   get hid() {
     return (navigator as Navigator & { hid?: Hid }).hid
+  }
+
+  get usb() {
+    return (navigator as Navigator & { usb?: USB }).usb
   }
 
   get serial() {
@@ -113,6 +122,57 @@ export class Controllers {
     await Promise.all(devices.map((device) => this.#openHid(device)))
   }
 
+  async pairFlightStick() {
+    const devices = await this.hid!.requestDevice({ filters: FLIGHT })
+    await Promise.all(devices.map((device) => this.#openHid(device)))
+  }
+
+  async pairScreen() {
+    const usb = this.usb!
+    const device = await usb.requestDevice({ filters: screenFilters })
+    if (this.#opened.has(device)) return
+    const name = device.productName || "DJI RC"
+    const controller = this.#make(
+      "usb",
+      [device.vendorId, device.productId, name].join(":"),
+      name,
+      device.vendorId,
+      device.productId,
+      djiSticks
+    )
+    const abort = new AbortController()
+    const close = () => this.#close(device)
+    const unplug = (event: Event) => {
+      if ((event as Event & { device: ScreenDevice }).device === device) close()
+    }
+    this.#opened.set(device, controller)
+    usb.addEventListener("disconnect", unplug)
+    globalThis.addEventListener?.("pagehide", close)
+    this.#detach.set(device, () => {
+      controller.input = null
+      abort.abort()
+      usb.removeEventListener("disconnect", unplug)
+      globalThis.removeEventListener?.("pagehide", close)
+    })
+    try {
+      await connectScreen(
+        device,
+        abort.signal,
+        (input) => {
+          controller.input = input
+        },
+        () => {
+          controller.input = null
+          this.#forget(controller)
+        }
+      )
+    } catch (error) {
+      if (!abort.signal.aborted) throw error
+    } finally {
+      if (this.#opened.get(device) === controller) close()
+    }
+  }
+
   async pairSerial() {
     await this.#openSerial(await this.serial!.requestPort({ filters: [{ usbVendorId: DJI }] }))
   }
@@ -133,9 +193,12 @@ export class Controllers {
       }
       controller.input = { axes: [...pad.axes], buttons: pad.buttons.map((button) => button.value) }
     }
-    const direct = [...this.#opened.values()].filter((controller) => controller.input)
+    const usable = (c: Controller) => !!c.input && c.input.axes.length >= this.#minimumAxes
+    const direct = [...this.#opened.values()].filter(usable)
     const others = [...this.#gamepads.values()].filter(
-      (pad) => !direct.some((controller) => controller.vendor === pad.vendor && controller.product === pad.product)
+      (pad) =>
+        usable(pad) &&
+        !direct.some((controller) => controller.vendor === pad.vendor && controller.product === pad.product)
     )
     for (const controller of [...direct, ...others]) if (this.#moved(controller)) this.#activate(controller)
     if (this.active && ![...direct, ...others].includes(this.active)) this.#activate(direct[0] ?? others[0] ?? null)
@@ -193,7 +256,9 @@ export class Controllers {
   async #openHid(device: HidDevice) {
     const known = matches(device, EDGETX) ? edgetxInput : matches(device, DJI_FPV_3) ? hidInput : null
     const collections = device.collections ?? []
-    const sticks = collections.filter(joystick)
+    const sticks = collections.filter(
+      (c) => joystick(c) || FLIGHT.some((f) => c.usagePage === f.usagePage && c.usage === f.usage)
+    )
     if ((!known && !sticks.length) || this.#opened.has(device)) return
     const reports = describe(sticks.length ? sticks : collections)
     const composite = sticks.length > 0 && sticks.length < collections.length
@@ -221,7 +286,19 @@ export class Controllers {
       controller.input = decode(data, reportId) ?? controller.input
       this.#listeners.forEach((listener) => listener(controller, reportId, data))
     }
-    this.#detach.set(device, () => device.removeEventListener("inputreport", receive))
+    const timer =
+      this.#minimumAxes && !known && !collections.some(joystick)
+        ? setTimeout(() => {
+            if ((controller.input?.axes.length ?? 0) < this.#minimumAxes) {
+              this.#close(device)
+              this.#failed(Object.assign(new Error("Not enough axes"), { name: "UseJoystickError" }))
+            }
+          }, 10000)
+        : undefined
+    this.#detach.set(device, () => {
+      clearTimeout(timer)
+      device.removeEventListener("inputreport", receive)
+    })
     device.addEventListener("inputreport", receive)
   }
 

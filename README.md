@@ -33,7 +33,16 @@ bun add anystick
 | DJI FPV Remote Controller 3 | WebHID, Chrome and Edge | None for the sticks |
 | DJI RC-N1 | Web Serial, Chrome and Edge | None for the sticks, it sends no buttons |
 
-DJI remotes with a screen (RC, RC 2, RC Pro) are not supported. RC-N2 and RC-N3 may work like the RC-N1, but nobody has tried.
+Experimental support includes the DJI RC (RM330) and RC 2 over WebUSB, and flight sticks or yokes that expose HID Simulation Controls. RC Pro models are candidates only when they use the same validated packet format. RC-N3 axis data has been replayed through the RC-N serial decoder. RC-N2 remains unverified.
+
+Use these methods in separate button handlers, after calling `start()`:
+
+```js
+if (controllers.usb) screenButton.onclick = () => controllers.pairScreen().catch(showError)
+if (controllers.hid) flightButton.onclick = () => controllers.pairFlightStick().catch(showError)
+```
+
+Screen radios require explicit selection each session. The promise stays pending while connected, like `pairSerial()`. Call `poll()` in your frame loop. The USB input becomes null after 500 ms without fresh data and closes after five seconds. The driver reads sticks and, on RM330, calibration. No button assignments are inferred. To ignore accessories with fewer axes when selecting the active device, pass `{ minimumAxes: 4 }` as the third constructor argument. Diagnostics still list those devices.
 
 **Tested so far:** a Jumper Bumblebee radio with EdgeTX 2.12.6 on macOS, automated tests, and simulated devices in Chromium. The DJI formats come from the projects below and have not been checked on real remotes here.
 
@@ -106,6 +115,8 @@ pnpm check
 ## Sources
 
 The code is written from scratch. The formats were learned from [EdgeTX](https://manual.edgetx.org/edgetx-how-to/joystick-mapping-information-for-game-developers), [fpv-web](https://github.com/rachmataditiya/fpv-web) (MIT) for the DJI FPV Remote Controller 3, and [RCSimBridge](https://github.com/reliasdomi/RCSimBridge) (MIT) for the DJI RC-N1.
+
+See [protocol sources and replay instructions](SOURCES.md) and [third-party notices](THIRD_PARTY_NOTICES.txt).
 
 ## Licence
 
